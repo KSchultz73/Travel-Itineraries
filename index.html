@@ -756,6 +756,8 @@
     .btn-add-comp:hover { background:#dcfce7; }
     .btn-ai-import { display:flex; align-items:center; gap:6px; padding:8px 14px; border-radius:8px; font-size:13px; font-weight:600; background:#f5f3ff; color:#5b21b6; border:1px solid #ddd6fe; }
     .btn-ai-import:hover { background:#ede9fe; }
+    .btn-paste-import { display:flex; align-items:center; gap:6px; padding:8px 14px; border-radius:8px; font-size:13px; font-weight:600; background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; }
+    .btn-paste-import:hover { background:#dbeafe; }
     .drop-zone { border:2px dashed #c4b5fd; border-radius:12px; padding:36px 24px; text-align:center; cursor:pointer; transition:border-color .15s,background .15s; margin-bottom:12px; }
     .drop-zone:hover, .drop-zone.dragging { border-color:#7c3aed; background:#f5f3ff; }
     .drop-zone .dz-icon { font-size:40px; margin-bottom:10px; }
@@ -1518,6 +1520,7 @@ const Views = {
   _flights(itin) {
     const addBtn = `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
       <button class="btn-add-comp" style="margin-bottom:0" onclick="Edit.add_flight(${itin.id})">+ Add Flight Booking</button>
+      <button class="btn-paste-import" onclick="FlightPaste.show(${itin.id})">📋 Paste Email</button>
       <button class="btn-ai-import" onclick="AIImport.show(${itin.id},'flight')">🤖 AI Import</button>
     </div>`;
     if (!itin.flights.length) return addBtn + `<div class="empty-state"><div class="icon">✈️</div><p>No flights recorded for this trip.</p></div>`;
@@ -5502,6 +5505,16 @@ const Edit = {
     App.render(); App.saveData();
   },
 
+  _read_flight(f) {
+    f.confirmationNo = gv('#f-conf');
+    f.price          = gvn('#f-price');
+    f.priceDue       = gvn('#f-priceDue');
+    f.howPaid        = gv('#f-howpaid');
+    f.dateBooked     = gv('#f-datebooked') || null;
+    f.bookedThrough  = gv('#f-bookedthrough');
+    f.comments       = gv('#f-comments');
+  },
+
   _read_seg(s) {
     s.passengerName = gv('#fs-passenger')||null;
     s.airline       = gv('#fs-airline');
@@ -8532,6 +8545,298 @@ const CubeLabels = {
 // ══════════════════════════════════════════════════════════════
 //  AI IMPORT
 // ══════════════════════════════════════════════════════════════
+// Deterministic parser for airline confirmation emails — no AI, no API key.
+const FlightText = {
+  MONTHS: { jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 },
+
+  // Common carriers, so a bare "Southwest Flight 123" yields a name and a code.
+  AIRLINES: [
+    [/\bsouthwest\b|\bswa\b/i,'Southwest','WN'], [/\bunited\b/i,'United','UA'],
+    [/\bamerican airlines\b|\baa\.com\b/i,'American','AA'], [/\bdelta\b/i,'Delta','DL'],
+    [/\balaska airlines\b/i,'Alaska','AS'], [/\bjetblue\b/i,'JetBlue','B6'],
+    [/\bspirit airlines\b/i,'Spirit','NK'], [/\bfrontier\b/i,'Frontier','F9'],
+    [/\bhawaiian\b/i,'Hawaiian','HA'], [/\ballegiant\b/i,'Allegiant','G4'],
+    [/\bair canada\b/i,'Air Canada','AC'], [/\bbritish airways\b/i,'British Airways','BA'],
+    [/\blufthansa\b/i,'Lufthansa','LH'], [/\bair france\b/i,'Air France','AF'],
+    [/\bklm\b/i,'KLM','KL'], [/\bvirgin atlantic\b/i,'Virgin Atlantic','VS'],
+    [/\bemirates\b/i,'Emirates','EK'], [/\bqatar\b/i,'Qatar Airways','QR'],
+    [/\btap air portugal\b|\btap portugal\b/i,'TAP Air Portugal','TP'],
+    [/\biberia\b/i,'Iberia','IB'], [/\baer lingus\b/i,'Aer Lingus','EI'],
+    [/\bqantas\b/i,'Qantas','QF'], [/\bair new zealand\b/i,'Air New Zealand','NZ'],
+    [/\bsingapore airlines\b/i,'Singapore Airlines','SQ'], [/\bcathay\b/i,'Cathay Pacific','CX'],
+    [/\ball nippon\b|\bana\b/i,'ANA','NH'], [/\bjapan airlines\b/i,'Japan Airlines','JL'],
+    [/\bicelandair\b/i,'Icelandair','FI'], [/\bryanair\b/i,'Ryanair','FR'],
+    [/\beasyjet\b/i,'easyJet','U2'], [/\bwestjet\b/i,'WestJet','WS'],
+  ],
+
+  // 3-letter uppercase tokens that turn up in emails but aren't airports.
+  NOT_AIRPORT: new Set(['AND','THE','FOR','YOU','ALL','NEW','ONE','TWO','DAY','AIR','FLY','NON','VIA',
+                        'MON','TUE','WED','THU','FRI','SAT','SUN','JAN','FEB','MAR','APR','JUN','JUL',
+                        'AUG','SEP','OCT','NOV','DEC','PDF','USD','EUR','GBP','PNR','ETA','ETD']),
+
+  _pad: n => String(n).padStart(2,'0'),
+
+  // Emails get pasted as HTML, or with non-breaking spaces and smart dashes.
+  clean(raw) {
+    return String(raw || '')
+      .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|tr|li|h\d)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&#39;|&apos;/gi, "'")
+      .replace(/[   ]/g, ' ')
+      .replace(/[‐-―−]/g, '-')
+      .split('\n').map(l => l.replace(/[ \t]+/g, ' ').trim()).join('\n');
+  },
+
+  // → "YYYY-MM-DD" or null. Handles Jan 06 2027 / January 6, 2027 /
+  // 6 Jan 2027 / 01/06/2027 / 2027-01-06, with an optional year fallback.
+  date(s, yearHint) {
+    if (!s) return null;
+    const Y = yearHint || new Date().getFullYear();
+    let m = s.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+    if (m) return `${m[1]}-${FlightText._pad(m[2])}-${FlightText._pad(m[3])}`;
+
+    // Month-name first: "Jan 06, 2027", "January 6 2027"
+    const reA = /\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?\s*,?\s*(20\d{2})?/g;
+    let mm;
+    while ((mm = reA.exec(s))) {
+      const mo = FlightText.MONTHS[mm[1].slice(0,3).toLowerCase()];
+      if (mo) return `${mm[3] || Y}-${FlightText._pad(mo)}-${FlightText._pad(mm[2])}`;
+    }
+    // Day first: "6 January 2027"
+    const reB = /\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?\s*,?\s*(20\d{2})?/g;
+    while ((mm = reB.exec(s))) {
+      const mo = FlightText.MONTHS[mm[2].slice(0,3).toLowerCase()];
+      if (mo) return `${mm[3] || Y}-${FlightText._pad(mo)}-${FlightText._pad(mm[1])}`;
+    }
+    // Numeric US order
+    m = s.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{2,4})\b/);
+    if (m) {
+      let y = m[3].length === 2 ? '20' + m[3] : m[3];
+      return `${y}-${FlightText._pad(m[1])}-${FlightText._pad(m[2])}`;
+    }
+    return null;
+  },
+
+  // → "HH:MM" 24-hour, or null.
+  time(s) {
+    if (!s) return null;
+    const m = s.match(/\b(\d{1,2}):(\d{2})\s*([AaPp])\.?\s*[Mm]\.?/) ||
+              s.match(/\b(\d{1,2}):(\d{2})\b/);
+    if (!m) return null;
+    let hr = parseInt(m[1], 10);
+    const mi = m[2];
+    const ap = m[3] ? m[3].toLowerCase() : null;
+    if (ap === 'p' && hr < 12) hr += 12;
+    if (ap === 'a' && hr === 12) hr = 0;
+    if (hr > 23) return null;
+    return `${FlightText._pad(hr)}:${mi}`;
+  },
+
+  // Airport code from a line: prefers "(SFO)", else a lone 3-letter token.
+  airport(s) {
+    if (!s) return '';
+    const p = s.match(/\(([A-Z]{3})\)/);
+    if (p) return p[1];
+    const hits = (s.match(/\b[A-Z]{3}\b/g) || []).filter(c => !FlightText.NOT_AIRPORT.has(c));
+    return hits.length ? hits[hits.length - 1] : '';
+  },
+
+  flightNo(s) {
+    if (!s) return '';
+    const m = s.match(/\bflight\s*(?:#|no\.?|number)?\s*[:\-]?\s*([A-Z]{1,3})?\s*(\d{1,4})\b/i) ||
+              s.match(/\b([A-Z]{2})\s?(\d{1,4})\b/);
+    if (!m) return '';
+    return ((m[1] || '') + m[2]).toUpperCase();
+  },
+
+  _blank(passengers, airline) {
+    return { passengerName: passengers[0] || '', airline, flightNo: '',
+             departDate: '', departCity: '', departTime: null, class: 'Coach',
+             arriveDate: '', arriveCity: '', arriveTime: null, seatNo: '' };
+  },
+
+  _bump(iso) {
+    if (!iso) return iso;
+    const d = new Date(iso + 'T12:00:00');
+    d.setDate(d.getDate() + 1);
+    return d.toISOString().slice(0, 10);
+  },
+
+  // One pass down the lines. A "Departs" line carrying a time opens a segment;
+  // the matching "Arrives" closes it. Dates and flight numbers seen on their own
+  // lines (e.g. "Departing Flight: Wed, Jan 06, 2027") carry into the next one.
+  parse(raw, opts = {}) {
+    const empty = { airline: '', confirmationNo: '', passengers: [], price: null,
+                    segments: [], warnings: [] };
+    const text  = FlightText.clean(raw);
+    const lines = text.split('\n').filter(l => l !== '');
+    if (!lines.length) {
+      return Object.assign(empty, { warnings: ['Nothing to read — paste the email text first.'] });
+    }
+
+    const yearHint = opts.yearHint || null;
+
+    let confirmationNo = '';
+    const cm = text.match(/(?:confirmation|record\s*locator|booking\s*(?:reference|ref|code)|reservation\s*(?:code|number)|pnr)\s*(?:#|no\.?|number|code)?\s*[:\-]?\s*\b([A-Z0-9]{5,8})\b/i);
+    if (cm) confirmationNo = cm[1].toUpperCase();
+
+    let airline = '', code = '';
+    for (const [re, name, c] of FlightText.AIRLINES) {
+      if (re.test(text)) { airline = name; code = c; break; }
+    }
+
+    const passengers = [];
+    const pm = text.match(/passenger\s*names?\(?s?\)?\s*[:\-]\s*(.+)/i);
+    if (pm) pm[1].split(/\s*,\s*|\s+and\s+/i).map(s => s.trim()).filter(Boolean)
+                 .forEach(n => passengers.push(n));
+
+    let price = null;
+    const prm = text.match(/(?:total|grand total|fare|amount(?:\s+paid)?|price)\b[^\n$]{0,24}\$\s?([\d,]+(?:\.\d{2})?)/i);
+    if (prm) price = parseFloat(prm[1].replace(/,/g, '')) || null;
+
+    const FNO_RE = /\bflight\s*(?:#|no\.?|number)?\s*[:\-]?\s*[A-Z]{0,3}\s*\d/i;
+    const segments = [];
+    let cur = null, pendingDate = null, pendingFno = '';
+
+    const flush = () => {
+      if (cur && (cur.departTime || cur.arriveTime)) segments.push(cur);
+      cur = null;
+    };
+    const normFno = (f) => (f && code && /^\d+$/.test(f)) ? code + f : f;
+
+    for (const line of lines) {
+      const d     = FlightText.date(line, yearHint);
+      const t     = FlightText.time(line);
+      const isDep = /\bdepart/i.test(line) && !!t;
+      const isArr = /\barriv/i.test(line) && !!t;
+      const isFno = FNO_RE.test(line);
+
+      // A date on its own (a leg header) applies to whatever comes next.
+      if (d && !t && !isDep && !isArr) pendingDate = d;
+
+      if (isFno && !isDep && !isArr) {
+        if (cur && cur.departTime) flush();
+        const f = normFno(FlightText.flightNo(line));
+        if (f) pendingFno = f;
+      }
+
+      if (isDep) {
+        if (cur && cur.departTime) flush();
+        if (!cur) cur = FlightText._blank(passengers, airline);
+        cur.departTime = t;
+        cur.departCity = FlightText.airport(line) || cur.departCity;
+        cur.departDate = d || pendingDate || '';
+        if (!cur.flightNo && pendingFno) cur.flightNo = pendingFno;
+      }
+
+      if (isArr) {
+        if (!cur) cur = FlightText._blank(passengers, airline);
+        cur.arriveTime = t;
+        cur.arriveCity = FlightText.airport(line) || cur.arriveCity;
+        cur.arriveDate = d || cur.departDate || pendingDate || '';
+        if (!cur.flightNo && pendingFno) cur.flightNo = pendingFno;
+      }
+
+      // Overnight only when the email says so — a westbound leg can land at an
+      // earlier clock time on the same calendar day.
+      if (cur && cur.arriveDate && /\+\s*1\s*day|next day|following day|arrives the next/i.test(line)) {
+        cur.arriveDate = FlightText._bump(cur.arriveDate);
+      }
+    }
+    flush();
+
+    const warnings = [];
+    if (!segments.length) warnings.push("Couldn't find any flights in that text.");
+    segments.forEach((s, i) => {
+      if (!s.departDate) warnings.push(`Flight ${i + 1}: no date found — set it below.`);
+      if (!s.departCity || !s.arriveCity) warnings.push(`Flight ${i + 1}: missing an airport code.`);
+    });
+
+    return { airline, confirmationNo, passengers, price, segments, warnings };
+  },
+};
+
+// ══════════════════════════════════════════════════════════════
+//  PASTE A FLIGHT CONFIRMATION  (no API key, no network)
+// ══════════════════════════════════════════════════════════════
+const FlightPaste = {
+  show(itinId) {
+    const body = `
+      <p style="font-size:13px;color:var(--muted);margin:0 0 12px;line-height:1.5">
+        Paste the confirmation email from your airline — all of it is fine.
+        Everything is read on your phone; nothing is sent anywhere and no API key is needed.
+      </p>
+      <div class="form-group">
+        <textarea id="fp-text" style="min-height:190px;font-family:ui-monospace,Menlo,monospace;font-size:12px"
+          placeholder="Paste the whole email here…" oninput="FlightPaste.preview(${itinId})"></textarea>
+      </div>
+      <div id="fp-preview"></div>`;
+    Modal.show('Paste Flight Confirmation', body, 'Add Flights', () => FlightPaste.commit(itinId));
+    setTimeout(() => $('#fp-text')?.focus(), 60);
+  },
+
+  _parse(itinId) {
+    const itin = find_itin(itinId);
+    const yr = itin && itin.startDate ? parseInt(String(itin.startDate).slice(0, 4), 10) : null;
+    return FlightText.parse(gv('#fp-text'), { yearHint: yr });
+  },
+
+  preview(itinId) {
+    const el = $('#fp-preview');
+    if (!el) return;
+    if (!gv('#fp-text').trim()) { el.innerHTML = ''; return; }
+    const r = FlightPaste._parse(itinId);
+    const meta = [
+      r.airline ? `✈ ${h(r.airline)}` : '',
+      r.confirmationNo ? `Conf# ${h(r.confirmationNo)}` : '',
+      r.passengers.length ? `${r.passengers.length} passenger${r.passengers.length > 1 ? 's' : ''}` : '',
+      r.price ? fmt_money(r.price) : '',
+    ].filter(Boolean).join(' · ');
+
+    el.innerHTML = `
+      ${meta ? `<div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">${meta}</div>` : ''}
+      ${r.segments.length ? `
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);margin-bottom:6px">
+          Found ${r.segments.length} flight${r.segments.length > 1 ? 's' : ''}
+        </div>
+        ${r.segments.map(s => `
+          <div style="display:flex;gap:10px;align-items:center;padding:9px 11px;border:1px solid var(--border);border-radius:9px;margin-bottom:6px;background:var(--card)">
+            <div style="font-weight:800;font-size:12px;color:var(--navy);min-width:58px">${h(s.flightNo || '—')}</div>
+            <div style="flex:1;min-width:0">
+              <div style="font-size:13.5px;font-weight:700">${h(s.departCity || '???')} → ${h(s.arriveCity || '???')}</div>
+              <div style="font-size:11.5px;color:var(--muted)">
+                ${s.departDate ? fmt_date(s.departDate) : '<span style="color:var(--red)">no date</span>'}
+                ${s.departTime ? ' · ' + fmt_time(s.departTime) : ''}${s.arriveTime ? ' → ' + fmt_time(s.arriveTime) : ''}
+                ${s.arriveDate && s.arriveDate !== s.departDate ? ' (arrives ' + fmt_date_short(s.arriveDate) + ')' : ''}
+              </div>
+            </div>
+          </div>`).join('')}` : ''}
+      ${r.warnings.length ? `
+        <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:9px 11px;font-size:12px;color:#92400e;line-height:1.5">
+          ${r.warnings.map(w => h(w)).join('<br>')}
+        </div>` : ''}
+      <p style="font-size:11.5px;color:var(--muted);margin:10px 0 0">
+        Add them, then tap Edit on any flight to fix anything that came through wrong.
+      </p>`;
+  },
+
+  commit(itinId) {
+    const r = FlightPaste._parse(itinId);
+    if (!r.segments.length) { alert("No flights found in that text.\n\nPaste the part of the email that lists the departure and arrival times."); return; }
+    const itin = find_itin(itinId);
+    const notes = r.passengers.length > 1 ? 'Passengers: ' + r.passengers.join(', ') : '';
+    itin.flights.push({
+      id: Date.now(),
+      confirmationNo: r.confirmationNo || '',
+      price: r.price, priceDue: null, howPaid: '', dateBooked: '',
+      bookedThrough: r.airline || '', comments: notes,
+      segments: r.segments, itineraryId: itinId,
+    });
+    Modal.hide(); State.tripTab = 'flights'; App.render(); App.saveData();
+  },
+};
+
 const AIImport = {
   _itinId: null,
 
@@ -8667,13 +8972,13 @@ const AIImport = {
   _promptFor(type) {
     const schemas = {
       hotel:    `{"hotelName":null,"hotelCity":null,"hotelState":null,"hotelAddress":null,"hotelPhone":null,"confirmationNo":null,"checkIn":null,"checkOut":null,"roomType":null,"price":null,"pricePer":"Night","bookedThrough":null,"comments":null}`,
-      flight:   `{"airline":null,"confirmationNo":null,"price":null,"bookedThrough":null,"departDate":null,"departTime":null,"departCity":null,"flightNo":null,"arriveDate":null,"arriveTime":null,"arriveCity":null,"seatNo":null,"comments":null}`,
+      flight:   `{"airline":null,"confirmationNo":null,"price":null,"bookedThrough":null,"comments":null,"segments":[{"airline":null,"flightNo":null,"departDate":null,"departTime":null,"departCity":null,"arriveDate":null,"arriveTime":null,"arriveCity":null,"seatNo":null,"class":null}]}`,
       car:      `{"company":null,"carType":null,"confirmationNo":null,"pickupDate":null,"pickupTime":null,"dropOffDate":null,"dropOffTime":null,"priceQuoted":null,"pricePer":"Day","bookedThrough":null,"comments":null}`,
       cruise:   `{"shipName":null,"reservationNo":null,"sailingDate":null,"departPort":null,"arrivalDate":null,"arrivePort":null,"noOfNights":null,"roomType":null,"stateRoomNo":null,"price":null,"guest1":null,"guest2":null,"bookedThrough":null,"comments":null}`,
       transfer: `{"vehicleType":null,"whenUsed":null,"confirmationNo":null,"pickupDate":null,"pickupTime":null,"pickupLocation":null,"dropOffDate":null,"dropOffTime":null,"dropOffLocation":null,"passengers":null,"priceQuoted":null,"bookedThrough":null,"comments":null}`,
       train:    `{"operator":null,"trainNo":null,"confirmationNo":null,"travelClass":null,"departDate":null,"departTime":null,"departStation":null,"arriveDate":null,"arriveTime":null,"arriveStation":null,"carNo":null,"seatNo":null,"price":null,"bookedThrough":null,"comments":null}`,
     };
-    return `Extract ${type} booking details from this confirmation. Return ONLY valid JSON with these exact fields (use null for anything not found, dates as YYYY-MM-DD strings, times as HH:MM):\n${schemas[type] || schemas.hotel}`;
+    return `Extract ${type} booking details from this confirmation. Return ONLY valid JSON with these exact fields (use null for anything not found, dates as YYYY-MM-DD strings, times as HH:MM, airports as 3-letter codes). If there is more than one leg, include EVERY one in the segments array, including the return flight:\n${schemas[type] || schemas.hotel}`;
   },
 
   async _callClaude(fileData, type) {
@@ -8730,8 +9035,17 @@ const AIImport = {
       Modal.show('Add Hotel (AI Pre-filled)', Forms.hotel(ho), 'Add', () => { Edit._read_hotel(ho); itin.hotels.push(ho); Modal.hide(); State.tripTab='hotels'; App.render(); App.saveData(); });
       sel('#f-priceper', ho.pricePer);
     } else if (type === 'flight') {
-      const seg = {departDate:data.departDate||'',departCity:data.departCity||'',departTime:data.departTime||'',flightNo:data.flightNo||'',arriveDate:data.arriveDate||'',arriveCity:data.arriveCity||'',arriveTime:data.arriveTime||'',seatNo:data.seatNo||'',airline:data.airline||''};
-      const bk = {id:Date.now(),confirmationNo:data.confirmationNo||'',airline:data.airline||'',price:data.price||null,howPaid:'',dateBooked:'',bookedThrough:data.bookedThrough||'',comments:data.comments||'',segments:[seg]};
+      // A booking may have several legs; fall back to the flat shape for older replies.
+      const rawSegs = Array.isArray(data.segments) && data.segments.length
+        ? data.segments : [data];
+      const segs = rawSegs.map(s => ({
+        passengerName:'', airline:s.airline||data.airline||'', flightNo:s.flightNo||'',
+        departDate:s.departDate||'', departCity:s.departCity||'', departTime:s.departTime||'',
+        class:s.class||'Coach',
+        arriveDate:s.arriveDate||s.departDate||'', arriveCity:s.arriveCity||'', arriveTime:s.arriveTime||'',
+        seatNo:s.seatNo||''
+      }));
+      const bk = {id:Date.now(),confirmationNo:data.confirmationNo||'',price:data.price||null,priceDue:null,howPaid:'',dateBooked:'',bookedThrough:data.bookedThrough||data.airline||'',comments:data.comments||'',segments:segs,itineraryId:itinId};
       Modal.show('Add Flight (AI Pre-filled)', Forms.flight(bk), 'Add', () => { Edit._read_flight(bk); itin.flights.push(bk); Modal.hide(); State.tripTab='flights'; App.render(); App.saveData(); });
     } else if (type === 'car') {
       const c = {company:data.company||'',carType:data.carType||'',confirmationNo:data.confirmationNo||'',priceQuoted:data.priceQuoted||null,pricePer:data.pricePer||'Day',howPaid:'',dateBooked:'',pickupDate:data.pickupDate||'',pickupTime:data.pickupTime||'',dropOffDate:data.dropOffDate||'',dropOffTime:data.dropOffTime||'',bookedThrough:data.bookedThrough||'',comments:data.comments||''};
