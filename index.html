@@ -758,6 +758,8 @@
     .btn-ai-import:hover { background:#ede9fe; }
     .btn-paste-import { display:flex; align-items:center; gap:6px; padding:8px 14px; border-radius:8px; font-size:13px; font-weight:600; background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; }
     .btn-paste-import:hover { background:#dbeafe; }
+    .cal-chip { font-size:12.5px; font-weight:600; padding:6px 11px; border-radius:20px; border:1px solid var(--border); background:var(--bg); color:var(--muted); cursor:pointer; }
+    .cal-chip.on { background:#eff6ff; border-color:#93c5fd; color:#1d4ed8; }
     .drop-zone { border:2px dashed #c4b5fd; border-radius:12px; padding:36px 24px; text-align:center; cursor:pointer; transition:border-color .15s,background .15s; margin-bottom:12px; }
     .drop-zone:hover, .drop-zone.dragging { border-color:#7c3aed; background:#f5f3ff; }
     .drop-zone .dz-icon { font-size:40px; margin-bottom:10px; }
@@ -1502,6 +1504,7 @@ const Views = {
           <button class="btn btn-secondary btn-sm" onclick="Edit.trip(${itin.id})">✏️ Edit Trip</button>
           <button class="btn btn-sm" style="background:rgba(255,255,255,.1);color:white;border:1px solid rgba(255,255,255,.3)" onclick="Print.options(${itin.id})">🖨️ Print / PDF</button>
           <button class="btn btn-sm" style="background:rgba(255,255,255,.1);color:white;border:1px solid rgba(255,255,255,.3)" onclick="PrintCal.show(${itin.id})">📅 Day-by-Day</button>
+          <button class="btn btn-sm" style="background:rgba(255,255,255,.1);color:white;border:1px solid rgba(255,255,255,.3)" onclick="CalExport.show(${itin.id})">🗓️ Add to Calendar</button>
           <button class="btn btn-sm" style="background:rgba(255,255,255,.1);color:white;border:1px solid rgba(255,255,255,.3)" onclick="CubeLabels.show(${itin.id})">📦 Cube Labels</button>
           ${PhotoLinks.heroBtn(itin)}
           <button onclick="Edit.delete_trip(${itin.id})" title="Delete Trip" style="margin-left:auto;background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.35);color:#fca5a5;border-radius:8px;padding:6px 10px;font-size:16px;line-height:1;cursor:pointer" onmouseover="this.style.background='rgba(239,68,68,.3)'" onmouseout="this.style.background='rgba(239,68,68,.15)'">🗑</button>
@@ -7368,6 +7371,393 @@ document.addEventListener('blur', e => {
 // ══════════════════════════════════════════════════════════════
 //  PRINT
 // ══════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════
+//  ADD TO CALENDAR
+// ══════════════════════════════════════════════════════════════
+// Exports a trip as calendar events. Times are written as "floating" local
+// times — no timezone attached — so every entry shows the hour printed on the
+// ticket. Attaching real zones would need an airport-to-timezone table the app
+// doesn't carry, and showing a Lisbon departure in Pacific time helps nobody.
+const Cal = {
+  VIS_KEY: 'cal_visibility',
+  // localStorage throws in private browsing and when site data is blocked, so
+  // the preference is best-effort and Private is the fallback either way.
+  getVis() {
+    try { return localStorage.getItem(Cal.VIS_KEY) || 'PRIVATE'; }
+    catch (e) { return 'PRIVATE'; }
+  },
+  setVis(v) {
+    try { localStorage.setItem(Cal.VIS_KEY, v); } catch (e) {}
+  },
+
+  CATS: [
+    ['flights',   '✈️ Flights'],
+    ['hotels',    '🏨 Hotels'],
+    ['cars',      '🚗 Car Rentals'],
+    ['cruises',   '🚢 Cruises'],
+    ['trains',    '🚆 Trains'],
+    ['transfers', '🚐 Transfers'],
+    ['activities','🎯 Activities'],
+  ],
+
+  _pad: n => String(n).padStart(2, '0'),
+  _dt:  d => String(d || '').replace(/-/g, ''),
+  _tm:  t => String(t || '').replace(':', '') + '00',
+
+  // Adds days to YYYY-MM-DD. All-day events need an exclusive end date.
+  _addDays(iso, n) {
+    const d = new Date(iso + 'T12:00:00');
+    d.setDate(d.getDate() + n);
+    return d.toISOString().slice(0, 10);
+  },
+
+  // Assumes an end when a booking gives none.
+  _plusMinutes(date, time, mins) {
+    const d = new Date(`${date}T${time}:00`);
+    d.setMinutes(d.getMinutes() + mins);
+    return { date: d.toISOString().slice(0, 10),
+             time: Cal._pad(d.getHours()) + ':' + Cal._pad(d.getMinutes()) };
+  },
+
+  _lines(pairs) {
+    return pairs.filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
+                .map(([k, v]) => `${k}: ${v}`).join('\n');
+  },
+
+  // ── Build the event list for a trip ──────────────────────────
+  events(itin, picked) {
+    const want = (k) => !picked || picked[k];
+    const out = [];
+    const money = (v) => (v || v === 0) ? fmt_money(v) : '';
+
+    if (want('flights')) (itin.flights || []).forEach(f => {
+      (f.segments || []).forEach((s, i) => {
+        if (!s.departDate) return;
+        const route = `${s.departCity || '?'} → ${s.arriveCity || '?'}`;
+        const end = (s.arriveDate && s.arriveTime)
+          ? { date: s.arriveDate, time: s.arriveTime }
+          : (s.departTime ? Cal._plusMinutes(s.departDate, s.departTime, 120) : null);
+        out.push({
+          id: `f${f.id}-${i}`, cat: 'flights',
+          title: `✈️ ${[s.airline, s.flightNo].filter(Boolean).join(' ')} ${route}`.replace(/\s+/g, ' ').trim(),
+          allDay: !s.departTime,
+          start: { date: s.departDate, time: s.departTime || null },
+          end:   end,
+          location: s.departCity || '',
+          desc: Cal._lines([
+            ['Airline', s.airline], ['Flight', s.flightNo], ['Route', route],
+            ['Departs', [s.departCity, s.departTime].filter(Boolean).join(' at ')],
+            ['Arrives', [s.arriveCity, s.arriveTime].filter(Boolean).join(' at ')],
+            ['Passenger', s.passengerName], ['Seat', s.seatNo], ['Class', s.class],
+            ['Confirmation', f.confirmationNo], ['Booked through', f.bookedThrough],
+            ['Price', money(f.price)], ['Notes', f.comments],
+          ]),
+        });
+      });
+    });
+
+    if (want('hotels')) (itin.hotels || []).forEach((ho, i) => {
+      if (!ho.checkIn) return;
+      const where = [ho.hotelAddress, ho.hotelCity, ho.hotelState].filter(Boolean).join(', ');
+      out.push({
+        id: `h${i}`, cat: 'hotels',
+        title: `🏨 ${ho.hotelName || 'Hotel'}`,
+        allDay: true,
+        start: { date: ho.checkIn, time: null },
+        end:   { date: ho.checkOut || ho.checkIn, time: null },
+        location: where || ho.hotelName || '',
+        desc: Cal._lines([
+          ['Hotel', ho.hotelName], ['Address', where], ['Phone', ho.hotelPhone],
+          ['Check-in', ho.checkIn], ['Check-out', ho.checkOut], ['Room', ho.roomType],
+          ['Confirmation', ho.confirmationNo], ['Booked through', ho.bookedThrough],
+          ['Price', money(ho.price) + (ho.pricePer ? ' / ' + ho.pricePer : '')], ['Notes', ho.comments],
+        ]),
+      });
+    });
+
+    if (want('cars')) (itin.rentalCars || []).forEach((c, i) => {
+      if (c.pickupDate) out.push({
+        id: `c${i}-p`, cat: 'cars',
+        title: `🚗 Pick up car — ${c.company || 'Rental'}`,
+        allDay: !c.pickupTime,
+        start: { date: c.pickupDate, time: c.pickupTime || null },
+        end: c.pickupTime ? Cal._plusMinutes(c.pickupDate, c.pickupTime, 60) : null,
+        location: c.company || '',
+        desc: Cal._lines([
+          ['Company', c.company], ['Car type', c.carType], ['Confirmation', c.confirmationNo],
+          ['Drop off', [c.dropOffDate, c.dropOffTime].filter(Boolean).join(' ')],
+          ['Price', money(c.priceQuoted) + (c.pricePer ? ' / ' + c.pricePer : '')],
+          ['Booked through', c.bookedThrough], ['Notes', c.comments],
+        ]),
+      });
+      if (c.dropOffDate) out.push({
+        id: `c${i}-d`, cat: 'cars',
+        title: `🚗 Return car — ${c.company || 'Rental'}`,
+        allDay: !c.dropOffTime,
+        start: { date: c.dropOffDate, time: c.dropOffTime || null },
+        end: c.dropOffTime ? Cal._plusMinutes(c.dropOffDate, c.dropOffTime, 30) : null,
+        location: c.company || '',
+        desc: Cal._lines([['Company', c.company], ['Confirmation', c.confirmationNo]]),
+      });
+    });
+
+    if (want('cruises')) (itin.cruises || []).forEach((c, i) => {
+      if (!c.sailingDate) return;
+      out.push({
+        id: `cr${i}`, cat: 'cruises',
+        title: `🚢 ${c.shipName || 'Cruise'}`,
+        allDay: true,
+        start: { date: c.sailingDate, time: null },
+        end:   { date: c.arrivalDate || c.sailingDate, time: null },
+        location: c.departPort || '',
+        desc: Cal._lines([
+          ['Ship', c.shipName], ['Departs', [c.departPort, c.departTime].filter(Boolean).join(' at ')],
+          ['Arrives', [c.arrivePort, c.arrivalDate].filter(Boolean).join(' on ')],
+          ['Nights', c.noOfNights], ['Stateroom', [c.roomType, c.stateRoomNo, c.deckNumber].filter(Boolean).join(' · ')],
+          ['Dining', c.diningTime], ['Guests', [c.guest1, c.guest2].filter(Boolean).join(', ')],
+          ['Reservation', c.reservationNo], ['Booked through', c.bookedThrough],
+          ['Price', money(c.totalPrice || c.price)], ['Notes', c.comments],
+        ]),
+      });
+    });
+
+    if (want('trains')) (itin.trains || []).forEach((t, i) => {
+      if (!t.departDate) return;
+      const route = `${t.departStation || '?'} → ${t.arriveStation || '?'}`;
+      const end = (t.arriveDate && t.arriveTime)
+        ? { date: t.arriveDate, time: t.arriveTime }
+        : (t.departTime ? Cal._plusMinutes(t.departDate, t.departTime, 120) : null);
+      out.push({
+        id: `t${i}`, cat: 'trains',
+        title: `🚆 ${[t.operator, t.trainNo].filter(Boolean).join(' ')} ${route}`.replace(/\s+/g, ' ').trim(),
+        allDay: !t.departTime,
+        start: { date: t.departDate, time: t.departTime || null },
+        end: end,
+        location: t.departStation || '',
+        desc: Cal._lines([
+          ['Operator', t.operator], ['Train', t.trainNo], ['Route', route],
+          ['Departs', [t.departStation, t.departTime].filter(Boolean).join(' at ')],
+          ['Arrives', [t.arriveStation, t.arriveTime].filter(Boolean).join(' at ')],
+          ['Passenger', t.passengerName], ['Coach', t.carNo], ['Seat', t.seatNo],
+          ['Class', t.travelClass], ['Confirmation', t.confirmationNo],
+          ['Booked through', t.bookedThrough], ['Price', money(t.price)], ['Notes', t.comments],
+        ]),
+      });
+    });
+
+    if (want('transfers')) (itin.groundTransfers || []).forEach((t, i) => {
+      if (!t.pickupDate) return;
+      const end = (t.dropOffDate && t.dropOffTime)
+        ? { date: t.dropOffDate, time: t.dropOffTime }
+        : (t.pickupTime ? Cal._plusMinutes(t.pickupDate, t.pickupTime, 60) : null);
+      out.push({
+        id: `x${i}`, cat: 'transfers',
+        title: `🚐 ${t.vehicleType || 'Transfer'}${t.whenUsed ? ' — ' + t.whenUsed : ''}`,
+        allDay: !t.pickupTime,
+        start: { date: t.pickupDate, time: t.pickupTime || null },
+        end: end,
+        location: t.pickupLocation || '',
+        desc: Cal._lines([
+          ['Vehicle', t.vehicleType], ['When', t.whenUsed],
+          ['Pick up', [t.pickupLocation, t.pickupTime].filter(Boolean).join(' at ')],
+          ['Drop off', [t.dropOffLocation, t.dropOffTime].filter(Boolean).join(' at ')],
+          ['Passengers', t.passengers], ['Confirmation', t.confirmationNo],
+          ['Booked through', t.bookedThrough], ['Price', money(t.priceQuoted)], ['Notes', t.comments],
+        ]),
+      });
+    });
+
+    if (want('activities')) (itin.activities || []).forEach((a, i) => {
+      if (!a.date) return;
+      out.push({
+        id: `a${i}`, cat: 'activities',
+        title: `🎯 ${a.activity || 'Activity'}`,
+        allDay: !a.time,
+        start: { date: a.date, time: a.time || null },
+        end: a.time ? Cal._plusMinutes(a.date, a.time, 120) : null,
+        location: a.location || '',
+        desc: Cal._lines([
+          ['Activity', a.activity], ['Where', a.location],
+          ['Price', money(a.price)], ['Notes', a.comments],
+        ]),
+      });
+    });
+
+    out.sort((x, y) => (x.start.date + (x.start.time || '')).localeCompare(y.start.date + (y.start.time || '')));
+    return out;
+  },
+
+  // ── iCalendar output ─────────────────────────────────────────
+  _esc: s => String(s == null ? '' : s)
+    .replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n'),
+
+  // RFC 5545 caps a line at 75 octets; continuations start with one space.
+  _byteLen(s) {
+    return (typeof TextEncoder !== 'undefined')
+      ? new TextEncoder().encode(s).length
+      : unescape(encodeURIComponent(s)).length;
+  },
+
+  _fold(line) {
+    const bytes = [...line].map(ch => [ch, Cal._byteLen(ch)]);
+    const out = []; let cur = '', len = 0;
+    for (const [ch, b] of bytes) {
+      if (len + b > 74) { out.push(cur); cur = ' '; len = 1; }
+      cur += ch; len += b;
+    }
+    out.push(cur);
+    return out.join('\r\n');
+  },
+
+  ics(events, opts = {}) {
+    const vis = opts.visibility || Cal.getVis();
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const L = ['BEGIN:VCALENDAR', 'VERSION:2.0',
+               'PRODID:-//Travel Itineraries//Add to Calendar//EN',
+               'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
+    events.forEach(e => {
+      L.push('BEGIN:VEVENT');
+      L.push(`UID:${e.id}-${Date.now()}@travel-itineraries`);
+      L.push(`DTSTAMP:${stamp}`);
+      if (e.allDay) {
+        L.push(`DTSTART;VALUE=DATE:${Cal._dt(e.start.date)}`);
+        // DTEND is exclusive, so a stay through the 11th ends on the 12th.
+        L.push(`DTEND;VALUE=DATE:${Cal._dt(Cal._addDays((e.end && e.end.date) || e.start.date, 1))}`);
+      } else {
+        L.push(`DTSTART:${Cal._dt(e.start.date)}T${Cal._tm(e.start.time)}`);
+        const end = e.end && e.end.date ? e.end : Cal._plusMinutes(e.start.date, e.start.time, 60);
+        L.push(`DTEND:${Cal._dt(end.date)}T${Cal._tm(end.time)}`);
+      }
+      L.push(Cal._fold(`SUMMARY:${Cal._esc(e.title)}`));
+      if (e.location) L.push(Cal._fold(`LOCATION:${Cal._esc(e.location)}`));
+      if (e.desc)     L.push(Cal._fold(`DESCRIPTION:${Cal._esc(e.desc)}`));
+      if (vis !== 'DEFAULT') L.push(`CLASS:${vis}`);
+      L.push('TRANSP:OPAQUE');
+      L.push('END:VEVENT');
+    });
+    L.push('END:VCALENDAR');
+    return L.join('\r\n') + '\r\n';
+  },
+
+  // ── Google Calendar prefilled link ───────────────────────────
+  // Note: Google's template URL has no visibility parameter, so an event added
+  // this way takes the calendar's own default. The .ics route is the one that
+  // can guarantee Private.
+  gcalUrl(e) {
+    const f = (d, t) => Cal._dt(d) + (t ? 'T' + Cal._tm(t) : '');
+    let dates;
+    if (e.allDay) {
+      dates = `${Cal._dt(e.start.date)}/${Cal._dt(Cal._addDays((e.end && e.end.date) || e.start.date, 1))}`;
+    } else {
+      const end = e.end && e.end.date ? e.end : Cal._plusMinutes(e.start.date, e.start.time, 60);
+      dates = `${f(e.start.date, e.start.time)}/${f(end.date, end.time)}`;
+    }
+    const p = new URLSearchParams({
+      action: 'TEMPLATE', text: e.title, dates,
+      details: e.desc || '', location: e.location || '',
+    });
+    return 'https://calendar.google.com/calendar/render?' + p.toString();
+  },
+};
+
+// ── Add-to-Calendar dialog ───────────────────────────────────
+const CalExport = {
+  _picked: {},
+
+  show(itinId) {
+    Cal.CATS.forEach(([k]) => { CalExport._picked[k] = true; });
+    Modal.show('Add to Calendar', CalExport._body(itinId), '', null);
+    $('#modal-actions').innerHTML =
+      `<button class="btn btn-secondary" onclick="Modal.hide()">Close</button>
+       <button class="btn btn-primary" onclick="CalExport.download(${itinId})">📥 Download .ics</button>`;
+  },
+
+  _body(itinId) {
+    const itin = find_itin(itinId);
+    const all  = Cal.events(itin);
+    const vis  = Cal.getVis();
+    const counts = {};
+    Cal.CATS.forEach(([k]) => { counts[k] = all.filter(e => e.cat === k).length; });
+    const shown = Cal.events(itin, CalExport._picked);
+
+    return `
+      <div class="form-group">
+        <label>Visibility</label>
+        <select id="cal-vis" onchange="Cal.setVis(this.value)">
+          <option value="PRIVATE"${vis === 'PRIVATE' ? ' selected' : ''}>🔒 Private (recommended)</option>
+          <option value="DEFAULT"${vis === 'DEFAULT' ? ' selected' : ''}>Calendar default</option>
+          <option value="PUBLIC"${vis === 'PUBLIC' ? ' selected' : ''}>Public</option>
+        </select>
+        <p class="hint" style="margin-top:6px">Written into the file as <code>CLASS:PRIVATE</code>, so events stay private once imported.</p>
+      </div>
+
+      <div class="form-group">
+        <label>What to include</label>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">
+          ${Cal.CATS.filter(([k]) => counts[k]).map(([k, label]) => `
+            <button type="button" class="cal-chip${CalExport._picked[k] ? ' on' : ''}"
+              onclick="CalExport.toggle(${itinId},'${k}')">${label} ${counts[k]}</button>`).join('')
+            || '<span style="font-size:13px;color:var(--muted)">Nothing with a date yet.</span>'}
+        </div>
+      </div>
+
+      ${shown.length ? `
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);margin:14px 0 6px">
+          ${shown.length} event${shown.length > 1 ? 's' : ''}
+        </div>
+        <div style="max-height:230px;overflow-y:auto;margin-bottom:10px">
+          ${shown.map(e => `
+            <div style="display:flex;gap:9px;align-items:center;padding:7px 9px;border:1px solid var(--border);border-radius:8px;margin-bottom:5px">
+              <div style="flex:1;min-width:0">
+                <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${h(e.title)}</div>
+                <div style="font-size:11.5px;color:var(--muted)">
+                  ${fmt_date(e.start.date)}${e.start.time ? ' · ' + fmt_time(e.start.time) : ' · all day'}
+                </div>
+              </div>
+              <a href="${h(Cal.gcalUrl(e))}" target="_blank" rel="noopener"
+                 style="flex-shrink:0;font-size:11px;font-weight:700;color:var(--blue);text-decoration:none;border:1px solid #bfdbfe;background:#eff6ff;border-radius:6px;padding:4px 7px"
+                 title="Open this one event in Google Calendar">🔗 Google</a>
+            </div>`).join('')}
+        </div>` : ''}
+
+      <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px 12px;font-size:12px;color:#1e40af;line-height:1.55">
+        <strong>Download .ics</strong> keeps your Private setting and adds everything at once —
+        on iPhone open it and pick your Google calendar; on a computer use
+        Google&nbsp;Calendar → Settings → Import.<br>
+        The <strong>🔗 Google</strong> links add one event each, but Google's link format has no
+        visibility setting, so those take your calendar's default and you'd set Private yourself.
+      </div>
+      <p style="font-size:11px;color:var(--muted);margin:9px 0 0;line-height:1.5">
+        Times are written exactly as they appear on your booking — a 10:00 departure shows as 10:00,
+        local to where it happens.
+      </p>`;
+  },
+
+  toggle(itinId, key) {
+    CalExport._picked[key] = !CalExport._picked[key];
+    $('#modal-body').innerHTML = CalExport._body(itinId);
+  },
+
+  download(itinId) {
+    const itin = find_itin(itinId);
+    const events = Cal.events(itin, CalExport._picked);
+    if (!events.length) { alert('Nothing selected to add.'); return; }
+    const ics = Cal.ics(events, { visibility: Cal.getVis() });
+    const name = (itin.title || 'trip').replace(/[^\w\-]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'trip';
+    try {
+      const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+      const url  = URL.createObjectURL(blob);
+      const a    = document.createElement('a');
+      a.href = url; a.download = `${name}.ics`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      Modal.hide();
+    } catch (e) {
+      alert('Could not create the calendar file: ' + e.message);
+    }
+  },
+};
+
 const Print = {
   options(id) {
     const itin = find_itin(id);
